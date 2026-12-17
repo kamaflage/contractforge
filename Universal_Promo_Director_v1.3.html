@@ -1779,6 +1779,199 @@
     let mediaRecorder = null;
     let recordedChunks = [];
 
+    /* ==========================================================================
+       FRAGMENTED MP4 -> STANDARD "FASTSTART" MP4 REMUXER
+       Chrome's MediaRecorder writes fragmented MP4 with no total duration in the
+       header. Players cope, but WhatsApp reads only the first fragment (~3 s).
+       This rewrites the file with a normal moov (full sample tables + duration).
+       ========================================================================== */
+    function remuxFragmentedMp4(buf) {
+      const u8 = new Uint8Array(buf);
+      const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+      const t4 = (o) => String.fromCharCode(u8[o], u8[o + 1], u8[o + 2], u8[o + 3]);
+      const u64 = (o) => dv.getUint32(o) * 4294967296 + dv.getUint32(o + 4);
+      function boxes(s, e) {
+        const out = [];
+        while (s + 8 <= e) {
+          let size = dv.getUint32(s), hdr = 8;
+          if (size === 1) { size = u64(s + 8); hdr = 16; } else if (size === 0) size = e - s;
+          if (size < hdr || s + size > e) break;
+          out.push({ type: t4(s + 4), start: s, end: s + size, body: s + hdr });
+          s += size;
+        }
+        return out;
+      }
+      const find = (list, type) => list.find((b) => b.type === type);
+      const top = boxes(0, u8.length);
+      const ftyp = find(top, "ftyp"), moov = find(top, "moov");
+      if (!moov) throw new Error("no moov");
+      const moovKids = boxes(moov.body, moov.end);
+      const mvex = find(moovKids, "mvex");
+      if (!mvex) throw new Error("not fragmented");
+
+      // trex defaults
+      const trex = {};
+      boxes(mvex.body, mvex.end).filter((b) => b.type === "trex").forEach((b) => {
+        const id = dv.getUint32(b.body + 4);
+        trex[id] = { dur: dv.getUint32(b.body + 12), size: dv.getUint32(b.body + 16), flags: dv.getUint32(b.body + 20) };
+      });
+
+      // Collect samples + chunks per track from every moof/mdat
+      const tracks = {}; // id -> {samples:[], chunks:[]}
+      const dataBlocks = []; // {src, len} appended in order to new mdat
+      let mdatCursor = 0;
+      for (let i = 0; i < top.length; i++) {
+        const moof = top[i];
+        if (moof.type !== "moof") continue;
+        let mdat = null;
+        for (let j = i + 1; j < top.length; j++) { if (top[j].type === "mdat") { mdat = top[j]; break; } if (top[j].type === "moof") break; }
+        if (!mdat) continue;
+        const blockBase = mdatCursor; // new-mdat offset of this mdat payload start
+        for (const traf of boxes(moof.body, moof.end).filter((b) => b.type === "traf")) {
+          const kids = boxes(traf.body, traf.end);
+          const tfhd = find(kids, "tfhd");
+          const tfFlags = dv.getUint32(tfhd.body) & 0xffffff;
+          const id = dv.getUint32(tfhd.body + 4);
+          let p = tfhd.body + 8, baseOff = moof.start;
+          if (tfFlags & 1) { baseOff = u64(p); p += 8; }
+          if (tfFlags & 2) p += 4;
+          const d = Object.assign({}, trex[id] || { dur: 0, size: 0, flags: 0 });
+          if (tfFlags & 8) { d.dur = dv.getUint32(p); p += 4; }
+          if (tfFlags & 0x10) { d.size = dv.getUint32(p); p += 4; }
+          if (tfFlags & 0x20) { d.flags = dv.getUint32(p); p += 4; }
+          const tr = tracks[id] || (tracks[id] = { samples: [], chunks: [] });
+          let cursor = null;
+          for (const trun of kids.filter((b) => b.type === "trun")) {
+            const ver = u8[trun.body];
+            const fl = dv.getUint32(trun.body) & 0xffffff;
+            const n = dv.getUint32(trun.body + 4);
+            let q = trun.body + 8;
+            if (fl & 1) { cursor = baseOff + dv.getInt32(q); q += 4; } else if (cursor === null) cursor = mdat.body;
+            let firstFlags = null;
+            if (fl & 4) { firstFlags = dv.getUint32(q); q += 4; }
+            const chunkStartAbs = cursor;
+            for (let k = 0; k < n; k++) {
+              let dur = d.dur, size = d.size, flags = d.flags, cto = 0;
+              if (fl & 0x100) { dur = dv.getUint32(q); q += 4; }
+              if (fl & 0x200) { size = dv.getUint32(q); q += 4; }
+              if (fl & 0x400) { flags = dv.getUint32(q); q += 4; } else if (k === 0 && firstFlags !== null) flags = firstFlags;
+              if (fl & 0x800) { cto = ver === 0 ? dv.getUint32(q) : dv.getInt32(q); q += 4; }
+              tr.samples.push({ dur, size, sync: !(flags & 0x10000), cto });
+              cursor += size;
+            }
+            tr.chunks.push({ off: blockBase + (chunkStartAbs - mdat.body), n });
+          }
+        }
+        dataBlocks.push(mdat);
+        mdatCursor += mdat.end - mdat.body;
+      }
+
+      // ---- box writing helpers
+      const cat = (arrs) => { let n = 0; arrs.forEach((a) => (n += a.length)); const o = new Uint8Array(n); let p = 0; arrs.forEach((a) => { o.set(a, p); p += a.length; }); return o; };
+      const mk = (type, ...payload) => {
+        const body = cat(payload), o = new Uint8Array(8 + body.length), v = new DataView(o.buffer);
+        v.setUint32(0, o.length); for (let i = 0; i < 4; i++) o[4 + i] = type.charCodeAt(i); o.set(body, 8); return o;
+      };
+      const words = (arr) => { const o = new Uint8Array(arr.length * 4), v = new DataView(o.buffer); arr.forEach((x, i) => v.setUint32(i * 4, x >>> 0)); return o; };
+
+      function buildMoov(chunkBase) {
+        // mdhd timescale per track, durations
+        const info = {};
+        let movieTs = 1000;
+        const mvhd = find(moovKids, "mvhd");
+        movieTs = dv.getUint32(mvhd.body + (u8[mvhd.body] === 1 ? 20 : 12));
+        let movieDur = 0;
+        const parts = [];
+        for (const kid of moovKids) {
+          if (kid.type === "mvex") continue;
+          if (kid.type === "trak") continue; // handled below to know movieDur first
+        }
+        // pre-compute durations
+        const trakInfo = moovKids.filter((k) => k.type === "trak").map((trak) => {
+          const tk = boxes(trak.body, trak.end);
+          const tkhd = find(tk, "tkhd"), mdia = find(tk, "mdia");
+          const mk2 = boxes(mdia.body, mdia.end);
+          const mdhd = find(mk2, "mdhd");
+          const id = dv.getUint32(tkhd.body + (u8[tkhd.body] === 1 ? 20 : 12));
+          const ts = dv.getUint32(mdhd.body + (u8[mdhd.body] === 1 ? 20 : 12));
+          const tr = tracks[id] || { samples: [], chunks: [] };
+          const dur = tr.samples.reduce((a, s) => a + s.dur, 0);
+          movieDur = Math.max(movieDur, Math.round((dur / ts) * movieTs));
+          return { trak, tk, tkhd, mdia, mk2, mdhd, id, ts, tr, dur };
+        });
+
+        const patch = (box, ver0Off, ver1Off, big, value) => {
+          const c = u8.slice(box.start, box.end), v = new DataView(c.buffer);
+          const off = (c[box.body - box.start] === 1 ? ver1Off : ver0Off) + (box.body - box.start);
+          if (c[box.body - box.start] === 1 && big) { v.setUint32(off, Math.floor(value / 4294967296)); v.setUint32(off + 4, value >>> 0); } else v.setUint32(off, value >>> 0);
+          return c;
+        };
+        const patchDur = (box, tsOff0, tsOff1, value) => {
+          const c = u8.slice(box.start, box.end), v = new DataView(c.buffer), b = box.body - box.start;
+          if (c[b] === 1) { const o = b + tsOff1 + 4; v.setUint32(o, Math.floor(value / 4294967296)); v.setUint32(o + 4, value >>> 0); }
+          else v.setUint32(b + tsOff0 + 4, value >>> 0);
+          return c;
+        };
+
+        const out = [];
+        for (const kid of moovKids) {
+          if (kid.type === "mvex") continue;
+          if (kid.type === "mvhd") { out.push(patchDur(kid, 12, 20, movieDur)); continue; }
+          if (kid.type !== "trak") { out.push(u8.slice(kid.start, kid.end)); continue; }
+          const ti = trakInfo.find((x) => x.trak === kid);
+          const { tr } = ti;
+          // stbl
+          const minf = find(ti.mk2, "minf"), mkids = boxes(minf.body, minf.end);
+          const stbl = find(mkids, "stbl"), skids = boxes(stbl.body, stbl.end);
+          const stsd = find(skids, "stsd");
+          const S = tr.samples;
+          // stts
+          const sttsE = []; S.forEach((s) => { const l = sttsE[sttsE.length - 1]; if (l && l[1] === s.dur) l[0]++; else sttsE.push([1, s.dur]); });
+          const stts = mk("stts", words([0, sttsE.length]), words(sttsE.flat()));
+          // stsc
+          const scE = []; tr.chunks.forEach((c, i) => { const l = scE[scE.length - 1]; if (!l || l[1] !== c.n) scE.push([i + 1, c.n, 1]); });
+          const stsc = mk("stsc", words([0, scE.length]), words(scE.flat()));
+          // stsz
+          const stsz = mk("stsz", words([0, 0, S.length]), words(S.map((s) => s.size)));
+          // stco
+          const stco = mk("stco", words([0, tr.chunks.length]), words(tr.chunks.map((c) => chunkBase + c.off)));
+          const extra = [];
+          if (S.some((s) => !s.sync)) {
+            const ss = []; S.forEach((s, i) => { if (s.sync) ss.push(i + 1); });
+            extra.push(mk("stss", words([0, ss.length]), words(ss)));
+          }
+          if (S.some((s) => s.cto !== 0)) {
+            const cE = []; S.forEach((s) => { const l = cE[cE.length - 1]; if (l && l[1] === s.cto) l[0]++; else cE.push([1, s.cto]); });
+            const neg = S.some((s) => s.cto < 0);
+            extra.push(mk("ctts", words([neg ? 0x01000000 : 0, cE.length]), words(cE.flat())));
+          }
+          const newStbl = mk("stbl", u8.slice(stsd.start, stsd.end), stts, ...extra, stsc, stsz, stco);
+          const minfOther = mkids.filter((b) => b.type !== "stbl").map((b) => u8.slice(b.start, b.end));
+          const newMinf = mk("minf", ...minfOther, newStbl);
+          const mdhdNew = patchDur(ti.mdhd, 12, 20, ti.dur);
+          const mdiaOther = ti.mk2.filter((b) => b.type !== "minf" && b.type !== "mdhd");
+          const mdiaParts = ti.mk2.map((b) => b.type === "minf" ? newMinf : b.type === "mdhd" ? mdhdNew : u8.slice(b.start, b.end));
+          const newMdia = mk("mdia", ...mdiaParts);
+          const tkDur = Math.round((ti.dur / ti.ts) * movieTs);
+          const trakParts = ti.tk.map((b) => b.type === "mdia" ? newMdia : b.type === "tkhd" ? patchDur(b, 16, 24, tkDur) : u8.slice(b.start, b.end));
+          out.push(mk("trak", ...trakParts));
+        }
+        return mk("moov", ...out);
+      }
+
+      const moov0 = buildMoov(0);
+      const ftypBytes = ftyp ? u8.slice(ftyp.start, ftyp.end) : mk("ftyp", new Uint8Array([105, 115, 111, 109, 0, 0, 2, 0, 105, 115, 111, 109, 109, 112, 52, 49]));
+      const mdatPayload = mdatCursor;
+      const base = ftypBytes.length + moov0.length + 8;
+      const moovFinal = buildMoov(base);
+      const mdatHead = new Uint8Array(8), mv = new DataView(mdatHead.buffer);
+      mv.setUint32(0, mdatPayload + 8); mdatHead.set([109, 100, 97, 116], 4);
+      const parts = [ftypBytes, moovFinal, mdatHead];
+      dataBlocks.forEach((m) => parts.push(u8.subarray(m.body, m.end)));
+      return cat(parts);
+    }
+
+
     function startExport() {
       try {
         const preset = EXPORT_PRESETS[state.presetKey];
@@ -1800,8 +1993,18 @@
         recordedChunks = [];
         mediaRecorder = new MediaRecorder(combined, opts);
         mediaRecorder.ondataavailable = (e) => { if (e.data && e.data.size > 0) recordedChunks.push(e.data); };
-        mediaRecorder.onstop = () => {
-          const blob = new Blob(recordedChunks, { type: state.exportFormat.mime || "video/webm" });
+        mediaRecorder.onstop = async () => {
+          const isMp4 = state.exportFormat.ext === "mp4";
+          let blob = new Blob(recordedChunks, { type: isMp4 ? "video/mp4" : (state.exportFormat.mime || "video/webm") });
+          if (isMp4) {
+            // Fix the "WhatsApp only plays 3 seconds" problem: rewrite fragmented MP4 as a normal MP4
+            try {
+              blob = new Blob([remuxFragmentedMp4(await blob.arrayBuffer())], { type: "video/mp4" });
+            } catch (err) {
+              console.warn("MP4 remux failed, saving raw recording", err);
+              showToast("Saved raw MP4 (could not finalize duration)", true);
+            }
+          }
           const filename = buildUniqueVideoFilename();
           const url = URL.createObjectURL(blob);
           const a = document.createElement("a");
